@@ -1,7 +1,15 @@
 'use strict';
 
 const path = require('path');
-const { parseModel, parseSnapshotBlocks, readPathList, readModelMaterializations } = require('./parser');
+const {
+  parseModel,
+  parseSnapshotBlocks,
+  readPathList,
+  readModelMaterializations,
+  readYamlModelVersions,
+  readYamlSnapshotNames,
+  parseYamlSnapshot,
+} = require('./parser');
 
 const SKIP_DIRS = new Set([
   'node_modules', '.git', '.venv', 'venv', 'env', 'dbt_packages', 'dbt_modules',
@@ -96,6 +104,36 @@ function folderMaterialization(cfg, folder) {
   return best ? best.materialized : null;
 }
 
+/**
+ * Reads target/manifest.json when it exists and is readable. It lists models,
+ * snapshots and seeds dbt knows about, including package models and versioned
+ * models that are not obvious from the files on disk. Returns null otherwise.
+ */
+function readManifest(root, io) {
+  const raw = io.readText(path.join(root, 'target', 'manifest.json'));
+  if (!raw) return null;
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const names = new Set();
+  const snapshots = new Set();
+  const nodes = data.nodes && typeof data.nodes === 'object' && !Array.isArray(data.nodes) ? data.nodes : {};
+  for (const node of Object.values(nodes)) {
+    if (!node || typeof node !== 'object') continue;
+    const rt = node.resource_type;
+    if (rt !== 'model' && rt !== 'snapshot' && rt !== 'seed') continue;
+    const name = typeof node.name === 'string' ? node.name : null;
+    if (!name) continue;
+    names.add(name);
+    if (rt === 'snapshot') snapshots.add(name);
+  }
+  return { names, snapshots };
+}
+
 function walk(dir, io, onFile, onDir, relBase = '') {
   for (const e of io.listDir(dir)) {
     if (e.name.startsWith('.')) continue;
@@ -116,36 +154,81 @@ function scanProject(cfg, io) {
   const models = new Map();
   const duplicates = [];
   const folders = new Set();
+  const aliases = new Map();
+  const versionedBases = new Set();
+  const yamlSnapshotDefs = [];
+  const manifest = readManifest(cfg.root, io);
+  const manifestNames = manifest ? manifest.names : new Set();
 
+  const modelFiles = [];
   for (const md of cfg.modelDirs) {
     if (!md.exists) continue;
     walk(md.abs, io, (abs, rel, name) => {
       const ext = path.extname(name).toLowerCase();
-      if (ext !== '.sql' && ext !== '.py') return;
-      const modelName = name.slice(0, -ext.length);
-      const text = io.readText(abs) || '';
-      const parsed = parseModel(text, ext === '.py');
-      const folder = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
-      const entry = {
-        name: modelName,
-        kind: 'model',
-        abs,
-        rel: toPosix(path.relative(cfg.root, abs)),
-        modelDir: md.rel,
-        folder,
-        group: folder ? folder.split('/')[0] : '',
-        language: ext === '.py' ? 'python' : 'sql',
-        ...parsed,
-      };
-      // config() in the file wins; otherwise the folder default from dbt_project.yml.
-      entry.materializedFrom = entry.materialized ? 'file' : null;
-      if (!entry.materialized) {
-        entry.materialized = folderMaterialization(cfg, folder);
-        if (entry.materialized) entry.materializedFrom = 'project';
+      if (ext === '.yml' || ext === '.yaml') {
+        const text = io.readText(abs) || '';
+        for (const [base, versions] of readYamlModelVersions(text)) {
+          if (versions.length) versionedBases.add(base);
+        }
+        for (const snap of readYamlSnapshotNames(text)) yamlSnapshotDefs.push({ name: snap, abs, rel, text });
+        return;
       }
-      if (models.has(modelName)) duplicates.push(entry.rel);
-      else models.set(modelName, entry);
+      if (ext !== '.sql' && ext !== '.py') return;
+      modelFiles.push({ abs, rel, name, md });
     }, (relDir) => folders.add(md.rel + '\u0000' + relDir));
+  }
+
+  const rawModelNames = new Set(modelFiles.map((f) => f.name.slice(0, -path.extname(f.name).length)));
+  const chosenVersion = new Map();
+  for (const f of modelFiles) {
+    const ext = path.extname(f.name).toLowerCase();
+    const rawName = f.name.slice(0, -ext.length);
+    const vm = /^(.+)_v([0-9]+)$/.exec(rawName);
+    let modelName = rawName;
+    let version = null;
+    if (vm) {
+      const base = vm[1];
+      // A file such as orders_v1.sql is a versioned model unless an unversioned
+      // orders.sql exists beside it without a YAML versions: declaration.
+      if (versionedBases.has(base) || !rawModelNames.has(base)) {
+        modelName = base;
+        version = Number(vm[2]);
+      }
+    }
+    const text = io.readText(f.abs) || '';
+    const parsed = parseModel(text, ext === '.py');
+    const folder = f.rel.includes('/') ? f.rel.slice(0, f.rel.lastIndexOf('/')) : '';
+    const entry = {
+      name: modelName,
+      kind: 'model',
+      abs: f.abs,
+      rel: toPosix(path.relative(cfg.root, f.abs)),
+      modelDir: f.md.rel,
+      folder,
+      group: folder ? folder.split('/')[0] : '',
+      language: ext === '.py' ? 'python' : 'sql',
+      ...parsed,
+    };
+    // config() in the file wins; otherwise the folder default from dbt_project.yml.
+    entry.materializedFrom = entry.materialized ? 'file' : null;
+    if (!entry.materialized) {
+      entry.materialized = folderMaterialization(cfg, folder);
+      if (entry.materialized) entry.materializedFrom = 'project';
+    }
+    if (version !== null) aliases.set(rawName, modelName);
+    if (models.has(modelName)) {
+      const prev = chosenVersion.get(modelName);
+      if (version !== null && typeof prev === 'number') {
+        if (version <= prev) continue;
+        models.set(modelName, entry);
+        chosenVersion.set(modelName, version);
+        continue;
+      }
+      duplicates.push(entry.rel);
+      continue;
+    }
+    models.set(modelName, entry);
+    if (version !== null) chosenVersion.set(modelName, version);
   }
 
   const seeds = new Map();
@@ -164,7 +247,13 @@ function scanProject(cfg, io) {
   for (const sd of cfg.snapshotDirs) {
     if (!sd.exists) continue;
     walk(sd.abs, io, (abs, rel, name) => {
-      if (!name.toLowerCase().endsWith('.sql')) return;
+      const lower = name.toLowerCase();
+      if (lower.endsWith('.yml') || lower.endsWith('.yaml')) {
+        const text = io.readText(abs) || '';
+        for (const snap of readYamlSnapshotNames(text)) yamlSnapshotDefs.push({ name: snap, abs, rel, text });
+        return;
+      }
+      if (!lower.endsWith('.sql')) return;
       for (const block of parseSnapshotBlocks(io.readText(abs) || '')) {
         if (!snapshots.has(block.name)) {
           snapshots.set(block.name, {
@@ -174,12 +263,22 @@ function scanProject(cfg, io) {
       }
     });
   }
+  for (const def of yamlSnapshotDefs) {
+    if (snapshots.has(def.name)) continue;
+    snapshots.set(def.name, {
+      name: def.name,
+      kind: 'snapshot',
+      abs: def.abs,
+      rel: toPosix(path.relative(cfg.root, def.abs)),
+      ...parseYamlSnapshot(def.text),
+    });
+  }
 
   const folderList = [...folders].sort().map((key) => {
     const [modelDir, folder] = key.split('\u0000');
     return { modelDir, folder };
   });
-  return { models, seeds, snapshots, duplicates, folders: folderList };
+  return { models, seeds, snapshots, duplicates, folders: folderList, aliases, manifestNames };
 }
 
 module.exports = { findProjectRoots, resolveFolder, readConfig, scanProject, folderMaterialization, toPosix };

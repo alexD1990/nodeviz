@@ -59,13 +59,20 @@ function shellWord(value) {
 // PowerShell and cmd: Windows paths (C:\..., backslashes) are fine without quotes.
 const WIN_SAFE_WORD = /^[A-Za-z0-9_+=:./\\-]+$/;
 const HOME_PREFIX = /^~[\\/]/;
+// PowerShell treats typographic single quotes like ASCII single quotes.
+const PS_SINGLE_QUOTES = /['\u2018\u2019\u201a\u201b]/g;
+// Inside double quotes, escape backtick, $, ASCII/typographic double quotes.
+const PS_DOUBLE_ESCAPE = /[`"$\u201c\u201d\u201e]/g;
+// Newlines and other control characters must never be typed into a command line.
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
+const CONTROL_CHAR = /[\u0000-\u001f\u007f]/;
 
-/** One PowerShell word: '...' with ' doubled; ~\ or ~/ becomes "$HOME\...". */
+/** One PowerShell word: '...' with every single-quote character doubled; ~\ or ~/ becomes "$HOME\...". */
 function psWord(value) {
-  const s = String(value);
+  const s = String(value).replace(CONTROL_CHARS, '');
   if (s && WIN_SAFE_WORD.test(s) && !s.startsWith('-')) return s;
-  if (HOME_PREFIX.test(s)) return `"$HOME${s.slice(1).replace(/[`"$]/g, '`$&')}"`;
-  return `'${s.replace(/'/g, "''")}'`;
+  if (HOME_PREFIX.test(s)) return `"$HOME${s.slice(1).replace(PS_DOUBLE_ESCAPE, '`$&')}"`;
+  return `'${s.replace(PS_SINGLE_QUOTES, '$&$&')}'`;
 }
 
 /**
@@ -103,9 +110,13 @@ function shellKind(shellPath, platform = process.platform) {
  */
 function selectorFor(node) {
   if (!node || !BOX_COMMANDS[node.kind]) return null;
-  if (node.kind === 'source') return /^source:[^.]+\..+/.test(String(node.id)) ? String(node.id) : null;
+  if (node.kind === 'source') {
+    const id = String(node.id || '');
+    if (!/^source:[^.]+\..+/.test(id) || CONTROL_CHAR.test(id)) return null;
+    return id;
+  }
   const name = String(node.name || node.id || '');
-  if (!name) return null;
+  if (!name || CONTROL_CHAR.test(name)) return null;
   return node.kind === 'seed' ? name : `+${name}`;
 }
 
