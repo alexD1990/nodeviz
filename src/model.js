@@ -10,10 +10,63 @@ const STATE_FILE = '.nodeviz.json';
 // Name used up to 0.3.0. Still read; moved to STATE_FILE the first time the canvas saves.
 const LEGACY_STATE_FILE = '.dbtflow.json';
 const NAME_RE = /^[a-z_][a-z0-9_]*$/;
+const SAFE_MODEL_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_HISTORY = 200;
 const REAL_KINDS = new Set(['model', 'seed', 'snapshot', 'source']);
 
 const clone = (o) => JSON.parse(JSON.stringify(o));
+const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+
+/** A model name that can safely become a file name inside the models folder. */
+function isSafeModelName(name) {
+  return typeof name === 'string' && SAFE_MODEL_NAME_RE.test(name) && !name.includes('..');
+}
+
+/** A relative folder path with no .. segment, absolute path, drive letter or null byte. */
+function isSafeFolder(folder) {
+  if (typeof folder !== 'string') return false;
+  if (folder === '') return true;
+  if (folder.includes('\0') || folder.includes('\\') || folder.includes('..')) return false;
+  if (/^[A-Za-z]:/.test(folder)) return false;
+  if (folder.startsWith('/') || path.posix.isAbsolute(folder) || path.win32.isAbsolute(folder)) return false;
+  if (/[\u0000-\u001f\u007f]/.test(folder)) return false;
+  return folder.split('/').every((part) => part && part !== '.' && part !== '..');
+}
+
+/** Validates and normalises a loaded .nodeviz.json; bad values fall back safely. */
+function sanitizeState(raw) {
+  const st = emptyState();
+  if (!isPlainObject(raw)) return st;
+  st.direction = raw.direction === 'TB' ? 'TB' : 'LR';
+  if (isPlainObject(raw.positions)) {
+    for (const [id, p] of Object.entries(raw.positions)) {
+      if (!isPlainObject(p)) continue;
+      if (typeof p.x !== 'number' || !Number.isFinite(p.x) || typeof p.y !== 'number' || !Number.isFinite(p.y)) continue;
+      st.positions[id] = { x: p.x, y: p.y };
+    }
+  }
+  if (isPlainObject(raw.planned)) {
+    for (const [name, spec] of Object.entries(raw.planned)) {
+      if (!isSafeModelName(name) || !isPlainObject(spec)) continue;
+      const folder = spec.folder === undefined ? '' : spec.folder;
+      if (!isSafeFolder(folder)) continue;
+      const modelDir = typeof spec.modelDir === 'string' ? spec.modelDir : '';
+      st.planned[name] = { modelDir, folder };
+    }
+  }
+  if (Array.isArray(raw.plannedEdges)) {
+    for (const e of raw.plannedEdges) {
+      if (!isPlainObject(e) || typeof e.from !== 'string' || typeof e.to !== 'string') continue;
+      st.plannedEdges.push({ from: e.from, to: e.to });
+    }
+  }
+  if (isPlainObject(raw.hidden)) {
+    for (const [id, kind] of Object.entries(raw.hidden)) {
+      if (typeof kind === 'string') st.hidden[id] = kind;
+    }
+  }
+  return st;
+}
 
 // Usual dbt layer folder names, in the order data flows through them.
 const LAYER_FOLDERS = [
@@ -61,13 +114,11 @@ class FlowModel {
     this.state = emptyState();
     if (raw) {
       try {
-        this.state = Object.assign(emptyState(), JSON.parse(raw));
+        this.state = sanitizeState(JSON.parse(raw));
       } catch (e) {
         this.loadError = `${path.basename(this.readPath)} could not be read (${e.message}). Starting with a fresh layout.`;
       }
     }
-    // Files from 0.2 may carry "home" spots from the old lock mode; boxes now move freely.
-    for (const p of Object.values(this.state.positions)) delete p.home;
     this.undoStack = [];
     this.redoStack = [];
     this.refresh();
@@ -84,6 +135,9 @@ class FlowModel {
   rebuild() {
     const nodes = new Map();
     const { models, seeds, snapshots } = this.scan;
+    const aliases = this.scan.aliases || new Map();
+    const manifestNames = this.scan.manifestNames || new Set();
+    const projectName = (this.cfg && this.cfg.projectName) || '';
     for (const m of models.values()) nodes.set(m.name, { ...m, id: m.name });
     for (const s of snapshots.values()) if (!nodes.has(s.name)) nodes.set(s.name, { ...s, id: s.name, group: '' });
     for (const s of seeds.values()) if (!nodes.has(s.name)) nodes.set(s.name, { ...s, id: s.name, group: '' });
@@ -116,9 +170,21 @@ class FlowModel {
         }
         addEdge(id, n.id, false);
       }
+      const externalRefs = new Set(
+        (n.packageRefs || [])
+          .filter((p) => p && p.package && p.package !== projectName)
+          .map((p) => p.name)
+      );
       for (const r of n.refs || []) {
-        if (!nodes.has(r)) nodes.set(r, { id: r, name: r, kind: 'missing', folder: '', group: '' });
-        addEdge(r, n.id, false);
+        const target = aliases.get(r) || r;
+        if (!nodes.has(target)) {
+          // Models from installed packages and models the manifest knows about
+          // (e.g. YAML-defined snapshots or versioned aliases) are not missing.
+          if (externalRefs.has(r)) continue;
+          if (manifestNames.has(r) || manifestNames.has(target)) continue;
+          nodes.set(target, { id: target, name: target, kind: 'missing', folder: '', group: '' });
+        }
+        addEdge(target, n.id, false);
       }
     }
     for (const e of this.state.plannedEdges) {
@@ -421,6 +487,7 @@ class FlowModel {
   createBox(name, place, x, y) {
     const err = this.validateName(name);
     if (err) return { ok: false, message: err };
+    if (!place || !isSafeFolder(place.folder || '')) return { ok: false, message: 'That folder is not inside the project.' };
     return this.transact(`Create box ${name}`, () => {
       this.state.planned[name] = { modelDir: place.modelDir, folder: place.folder || '' };
       this.state.positions[name] = { x: Math.round(x), y: Math.round(y) };
@@ -451,6 +518,7 @@ class FlowModel {
   setFolder(id, place) {
     const n = this.nodes.get(id);
     if (!n || n.kind !== 'planned') return { ok: false, message: 'Only boxes without a file can change folder here.' };
+    if (!place || !isSafeFolder(place.folder || '')) return { ok: false, message: 'That folder is not inside the project.' };
     const label = place.folder ? `${place.modelDir}/${place.folder}` : place.modelDir;
     return this.transact(`Move ${id} to ${label}`, () => {
       this.state.planned[id] = { modelDir: place.modelDir, folder: place.folder || '' };
@@ -784,9 +852,20 @@ class FlowModel {
   // ---------------------------------------------------------------- files
 
   targetPath(name) {
+    if (!isSafeModelName(name)) throw new Error(`Invalid model name "${name}".`);
     const spec = this.state.planned[name];
+    if (!spec || typeof spec !== 'object') throw new Error(`No planned box named "${name}".`);
+    const folder = typeof spec.folder === 'string' ? spec.folder : '';
+    if (!isSafeFolder(folder)) throw new Error(`Folder "${folder}" is not inside the model folder.`);
     const dir = this.cfg.modelDirs.find((d) => d.rel === spec.modelDir) || this.cfg.modelDirs[0];
-    return path.join(dir.abs, ...(spec.folder ? spec.folder.split('/') : []), name + '.sql');
+    if (!dir) throw new Error('The project has no model folder.');
+    const dirAbs = path.resolve(dir.abs);
+    const target = path.resolve(dirAbs, ...(folder ? folder.split('/') : []), name + '.sql');
+    const rel = path.relative(dirAbs, target);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new Error(`Refusing to create ${name}.sql outside ${dir.rel || 'the model folder'}.`);
+    }
+    return target;
   }
 
   /**
@@ -810,11 +889,18 @@ class FlowModel {
   createFiles(ids, opts = {}) {
     const names = ids.filter((id) => this.nodes.get(id) && this.nodes.get(id).kind === 'planned');
     if (!names.length) return { ok: false, message: 'There are no boxes without a file.' };
+    const targets = new Map();
     for (const name of names) {
-      const abs = this.targetPath(name);
+      let abs;
+      try {
+        abs = this.targetPath(name);
+      } catch (e) {
+        return { ok: false, message: e.message };
+      }
       if (this.io.exists(abs)) {
         return { ok: false, message: `${path.relative(this.cfg.root, abs)} already exists.` };
       }
+      targets.set(name, abs);
     }
     const label = names.length === 1 ? `Create file ${names[0]}.sql` : `Create ${names.length} files`;
     const created = [];
@@ -829,7 +915,7 @@ class FlowModel {
           .filter(Boolean)
           .sort((a, b) => (this.state.positions[a.id]?.y ?? 0) - (this.state.positions[b.id]?.y ?? 0))
           .map(depFor);
-        const abs = this.targetPath(name);
+        const abs = targets.get(name) || this.targetPath(name);
         write(abs, generateModelSql(deps));
         created.push(abs);
         if (opts.modelsYml) {
