@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+**Security and robustness**
+
+- **Model path validation.** Planned model names and folders in `.nodeviz.json` and when creating files are validated to prevent path traversal outside the project.
+- **Hardened PowerShell command quoting.** Escapes all PowerShell single-quote and typographic double-quote characters and strips control characters from dbt command arguments.
+- **Resilient `.nodeviz.json` loading.** Handles null or wrong-typed values in layout files gracefully without crashing.
+- **Parser and manifest improvements.** Better handling of versioned models, cross-package `ref()`, YAML-defined snapshots, `target/manifest.json` lookup, `--` inside SQL string literals, and `ref()` inside simple Jinja `for` loops.
+- **Hardened CI and release workflows.** Pinned GitHub Actions to full commit SHAs and restricted default token permissions.
+
 ## 0.3.2 (preview)
 
 **Focus on one lineage** (thanks to [@SudoCerb](https://github.com/SudoCerb), #1)
