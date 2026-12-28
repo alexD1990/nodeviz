@@ -5,6 +5,8 @@
  * a dependency to an existing model as an import CTE at the top of the file.
  */
 
+const { stripComments: stripSqlComments } = require('./parser');
+
 const INDENT = '    ';
 
 function depExpression(dep) {
@@ -148,13 +150,6 @@ function removeImportCte(sql, dep) {
     return { sql: sql.slice(0, withKw.index) + rest, changed: true, reason: null };
   }
   return unchanged('unexpected');
-}
-
-function stripSqlComments(text) {
-  return text
-    .replace(/\{#[\s\S]*?#\}/g, ' ')
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/--[^\n]*/g, ' ');
 }
 
 module.exports = { generateModelSql, insertDependency, removeImportCte, alreadyDepends, headerLength, depExpression };
